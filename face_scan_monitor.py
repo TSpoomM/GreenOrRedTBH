@@ -1,10 +1,14 @@
+"""Polling loop that watches a Hikvision device for face-scan events."""
+
 import time
 from datetime import datetime, timedelta
 
 import requests
 
 
-class FaceScanMonitor:
+class FaceScanMonitor:  # pylint: disable=too-few-public-methods
+    """Polls a HikvisionClient, classifies events, and dispatches results."""
+
     def __init__(self, client, classifier, on_event, poll_interval=1.5, overlap_seconds=5):
         self.client = client
         self.classifier = classifier
@@ -30,6 +34,7 @@ class FaceScanMonitor:
         return True
 
     def run(self):
+        """Connect, then poll for and dispatch new events until interrupted."""
         self.client.connect()
 
         print("\n========================================")

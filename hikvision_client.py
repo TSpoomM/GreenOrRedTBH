@@ -1,15 +1,20 @@
+"""HTTP client for a Hikvision device's AcsEvent search API."""
+
 import uuid
 
 import requests
 
 
 class HikvisionClient:
+    """Talks to one Hikvision device's ISAPI AccessControl/AcsEvent endpoint."""
+
     def __init__(self, ip, username, password, max_results=50):
         self.url = f"http://{ip}/ISAPI/AccessControl/AcsEvent?format=json"
         self.auth = requests.auth.HTTPDigestAuth(username, password)
         self.max_results = max_results
 
     def connect(self):
+        """Probe the device and raise ConnectionError if it's unreachable."""
         print("Connecting to Hikvision...")
 
         response = requests.post(
@@ -50,6 +55,7 @@ class HikvisionClient:
         return response.json().get("AcsEvent", {})
 
     def fetch_events(self, start_time, end_time):
+        """Return all AcsEvent records between start_time and end_time, paginated."""
         events = []
         position = 0
 

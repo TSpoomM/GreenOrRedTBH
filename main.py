@@ -1,3 +1,5 @@
+"""Entry point: wire up the Hikvision client, classifier, and monitor."""
+
 from config import IP_HY, PASSWORD, USERNAME
 from event_classifier import FaceEventClassifier
 from event_logger import EventLogger
