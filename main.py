@@ -9,6 +9,7 @@ from face_scan_monitor import FaceScanMonitor
 from hikvision_client import HikvisionClient
 from led_controller import LedController
 from scan_display import ScanDisplay
+from sound_alert import SoundAlert
 
 
 def main():
@@ -19,7 +20,8 @@ def main():
     classifier = FaceEventClassifier()
     display = ScanDisplay()
     led = LedController()
-    handler = EventHandler(display, led)
+    sound = SoundAlert()
+    handler = EventHandler(display, led, sound)
 
     monitor = FaceScanMonitor(
         client,

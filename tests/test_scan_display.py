@@ -58,4 +58,4 @@ def test_reset_restores_idle_state(display):
     display._reset()  # pylint: disable=protected-access
 
     assert display._label.cget("bg") == display.IDLE_COLOR  # pylint: disable=protected-access
-    assert display._label.cget("text") == "READY"
+    assert display._label.cget("text") == "READY"  # pylint: disable=protected-access
