@@ -1,15 +1,33 @@
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import requests
 
 
 class FaceScanMonitor:
-    def __init__(self, client, classifier, on_event, poll_interval=1.5):
+    def __init__(self, client, classifier, on_event, poll_interval=1.5, overlap_seconds=5):
         self.client = client
         self.classifier = classifier
         self.on_event = on_event
         self.poll_interval = poll_interval
+        self.overlap_seconds = overlap_seconds
+        self._seen_serials = set()
+
+    def _is_new(self, event):
+        serial = event.get("serialNo")
+
+        if serial is None:
+            return True
+
+        if serial in self._seen_serials:
+            return False
+
+        self._seen_serials.add(serial)
+
+        if len(self._seen_serials) > 1000:
+            self._seen_serials = set(sorted(self._seen_serials)[-500:])
+
+        return True
 
     def run(self):
         self.client.connect()
@@ -23,7 +41,8 @@ class FaceScanMonitor:
 
         while True:
             now = datetime.now().astimezone()
-            start_str = next_start.isoformat(timespec="seconds")
+            query_start = next_start - timedelta(seconds=self.overlap_seconds)
+            start_str = query_start.isoformat(timespec="seconds")
             end_str = now.isoformat(timespec="seconds")
 
             try:
@@ -33,6 +52,9 @@ class FaceScanMonitor:
                 events = []
 
             for event in events:
+                if not self._is_new(event):
+                    continue
+
                 result = self.classifier.classify(event)
 
                 if result is None:

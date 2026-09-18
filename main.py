@@ -5,12 +5,8 @@ from face_scan_monitor import FaceScanMonitor
 from hikvision_client import HikvisionClient
 
 
-def main():
+if __name__ == "__main__":
     client = HikvisionClient(IP_HY, USERNAME, PASSWORD)
     classifier = FaceEventClassifier()
     monitor = FaceScanMonitor(client, classifier, on_event=EventLogger.log)
     monitor.run()
-
-
-if __name__ == "__main__":
-    main()
