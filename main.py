@@ -2,7 +2,7 @@
 
 import threading
 
-from config import IP_HY, PASSWORD, USERNAME
+import config
 from event_classifier import FaceEventClassifier
 from event_handler import EventHandler
 from face_scan_monitor import FaceScanMonitor
@@ -14,12 +14,15 @@ from sound_alert import SoundAlert
 
 def main():
     """Start the monitor and display."""
-    ip = IP_HY[0] if isinstance(IP_HY, list) else IP_HY
+    ip = config.IP_HY[0] if isinstance(config.IP_HY, list) else config.IP_HY
 
-    client = HikvisionClient(ip, USERNAME, PASSWORD)
+    client = HikvisionClient(ip, config.USERNAME, config.PASSWORD)
     classifier = FaceEventClassifier()
     display = ScanDisplay()
-    led = LedController()
+    led = LedController(
+        port=getattr(config, "ESP32_SERIAL_PORT", None),
+        baudrate=getattr(config, "ESP32_BAUDRATE", 9600),
+    )
     sound = SoundAlert()
     handler = EventHandler(display, led, sound)
 

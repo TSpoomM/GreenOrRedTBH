@@ -13,6 +13,7 @@ platformdirs==4.11.10
 pluggy==1.6.0
 Pygments==2.21.0
 pylint==4.0.8
+pyserial==3.5
 pytest==9.1.1
 requests==2.34.2
 tomlkit==0.15.1

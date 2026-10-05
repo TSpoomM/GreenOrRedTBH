@@ -30,7 +30,7 @@ One class per file, each with a single job:
 | `event_handler.py` | `EventHandler` | Fans one classified event out to every output sink |
 | `event_logger.py` | `EventLogger` | Prints `id | name | result | time` to the console |
 | `scan_display.py` | `ScanDisplay` | Fullscreen Tkinter window, green on PASS / red on FAIL |
-| `led_controller.py` | `LedController` | **Stub** — logs which LED color it would switch to; swap in real GPIO/relay calls here once hardware is connected |
+| `led_controller.py` | `LedController` | Sends PASS/FAIL serial commands to the ESP32 relay controller when `ESP32_SERIAL_PORT` is configured |
 | `sound_alert.py` | `SoundAlert` | Plays a system alert sound (Windows `winsound`) on FAIL only |
 | `config.py` | — | Device credentials (gitignored — not committed) |
 | `main.py` | — | Wires everything together and starts the app |
@@ -53,6 +53,11 @@ Create `config.py` in the project root (not committed):
 IP_HY = "your-IP"
 USERNAME = "CHANGE_ME"
 PASSWORD = "CHANGE_ME"
+
+# Optional: enable ESP32 relay output over USB serial.
+# Check the port in Arduino IDE > Tools > Port.
+ESP32_SERIAL_PORT = "COM3"
+ESP32_BAUDRATE = 9600
 ```
 
 ## Run
@@ -64,6 +69,7 @@ python main.py
 Opens a fullscreen window (press `Esc` to close) and starts polling. Scan a
 face on the device — the window turns green (PASS) or red (FAIL), the
 console logs the event, and the LED stub prints what it would do.
+
 
 ## Tests
 
