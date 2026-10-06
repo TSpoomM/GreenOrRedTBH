@@ -48,16 +48,21 @@ const int RELAY_RED_PIN = 22;
 const int RELAY_ON = HIGH;
 const int RELAY_OFF = LOW;
 
-const unsigned long POLL_INTERVAL_MS = 1500;
+const unsigned long POLL_INTERVAL_MS = 1000;
+const uint16_t HTTP_TIMEOUT_MS = 1500;
+const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+const unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
 const int OVERLAP_SECONDS = 5;
-const int MAX_RESULTS = 50;
+const int MAX_RESULTS = 20;
 const size_t SEEN_SERIAL_COUNT = 500;
-const int READY_BLINK_COUNT = 2;
+const int READY_BLINK_COUNT = 3;
 const int READY_BLINK_MS = 250;
 const unsigned long RESULT_LIGHT_MS = 3000;
+const uint32_t CPU_FREQ_MHZ = 80;
+const bool ENABLE_WIFI_SLEEP = true;
 
 // JSON capacity depends on the number and size of events returned per poll.
-const size_t JSON_DOC_CAPACITY = 32768;
+const size_t JSON_DOC_CAPACITY = 8192;
 
 // ------------------------- Runtime state -------------------------
 
@@ -67,12 +72,33 @@ String hikvisionTimeUrl;
 String hikvisionTimeUri = "/ISAPI/System/time";
 time_t nextStart = 0;
 unsigned long lastPollMs = 0;
+unsigned long lastWiFiRetryMs = 0;
 unsigned long resultLightOffAtMs = 0;
 
-String seenSerials[SEEN_SERIAL_COUNT];
+uint32_t seenSerialHashes[SEEN_SERIAL_COUNT];
 size_t seenSerialIndex = 0;
+DynamicJsonDocument acsEventDoc(JSON_DOC_CAPACITY);
+StaticJsonDocument<384> acsEventFilter;
+String acsDigestChallenge;
+String timeDigestChallenge;
+uint32_t acsDigestNonceCount = 0;
+uint32_t timeDigestNonceCount = 0;
 
 bool syncFromHikvisionTime();
+
+void initJsonFilter()
+{
+  JsonObject acsEvent = acsEventFilter.createNestedObject("AcsEvent");
+  acsEvent["totalMatches"] = true;
+
+  JsonArray infoList = acsEvent.createNestedArray("InfoList");
+  JsonObject event = infoList.createNestedObject();
+  event["serialNo"] = true;
+  event["major"] = true;
+  event["minor"] = true;
+  event["employeeNoString"] = true;
+  event["name"] = true;
+}
 
 // ------------------------- Relay output -------------------------
 
@@ -120,8 +146,10 @@ void readyBlink()
 
   for (int i = 0; i < READY_BLINK_COUNT; i++) {
     digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
+    digitalWrite(RELAY_RED_PIN, RELAY_ON);
     delay(READY_BLINK_MS);
     digitalWrite(RELAY_GREEN_PIN, RELAY_OFF);
+    digitalWrite(RELAY_RED_PIN, RELAY_OFF);
     delay(READY_BLINK_MS);
   }
 
@@ -164,20 +192,31 @@ void handleSerialCommand()
 
 // ------------------------- WiFi and time -------------------------
 
-void connectWiFi()
+bool connectWiFi()
 {
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(ENABLE_WIFI_SLEEP);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   Serial.print("Connecting to WiFi");
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
+  unsigned long startMs = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startMs < WIFI_CONNECT_TIMEOUT_MS) {
+    delay(250);
+    handleSerialCommand();
+    updateResultLightTimeout();
     Serial.print(".");
+  }
+
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println();
+    Serial.println("[WARN] WiFi connect timeout; will retry");
+    return false;
   }
 
   Serial.println();
   Serial.print("WiFi connected: ");
   Serial.println(WiFi.localIP());
+  return true;
 }
 
 void syncClock()
@@ -260,7 +299,7 @@ String getDigestValue(const String& challenge, const String& key)
   return value;
 }
 
-String makeDigestAuthorization(const String& challenge, const String& method, const String& uri)
+String makeDigestAuthorization(const String& challenge, const String& method, const String& uri, uint32_t& nonceCount)
 {
   String realm = getDigestValue(challenge, "realm");
   String nonce = getDigestValue(challenge, "nonce");
@@ -281,7 +320,10 @@ String makeDigestAuthorization(const String& challenge, const String& method, co
     qop = "auth";
   }
 
-  String nc = "00000001";
+  nonceCount++;
+  char ncBuffer[9];
+  snprintf(ncBuffer, sizeof(ncBuffer), "%08lx", (unsigned long)nonceCount);
+  String nc = ncBuffer;
   String cnonce = makeSearchId();
   String ha1 = md5Hex(String(HIKVISION_USERNAME) + ":" + realm + ":" + String(HIKVISION_PASSWORD));
   String ha2 = md5Hex(method + ":" + uri);
@@ -363,6 +405,7 @@ int getText(const String& url, const String& uri, String* body, String* wwwAuthe
   const char* authHeaders[] = {"WWW-Authenticate"};
 
   http.begin(url);
+  http.setTimeout(HTTP_TIMEOUT_MS);
   http.collectHeaders(authHeaders, 1);
   if (authorization.length() > 0) {
     http.addHeader("Authorization", authorization);
@@ -380,10 +423,21 @@ bool syncFromHikvisionTime()
 {
   String body;
   String wwwAuthenticate;
-  int statusCode = getText(hikvisionTimeUrl, hikvisionTimeUri, &body, &wwwAuthenticate);
+  int statusCode = -1;
+
+  if (timeDigestChallenge.length() > 0) {
+    String authorization = makeDigestAuthorization(timeDigestChallenge, "GET", hikvisionTimeUri, timeDigestNonceCount);
+    statusCode = getText(hikvisionTimeUrl, hikvisionTimeUri, &body, &wwwAuthenticate, authorization);
+  }
+
+  if (timeDigestChallenge.length() == 0) {
+    statusCode = getText(hikvisionTimeUrl, hikvisionTimeUri, &body, &wwwAuthenticate);
+  }
 
   if (statusCode == HTTP_CODE_UNAUTHORIZED) {
-    String authorization = makeDigestAuthorization(wwwAuthenticate, "GET", hikvisionTimeUri);
+    timeDigestChallenge = wwwAuthenticate;
+    timeDigestNonceCount = 0;
+    String authorization = makeDigestAuthorization(timeDigestChallenge, "GET", hikvisionTimeUri, timeDigestNonceCount);
     if (authorization.length() == 0) {
       Serial.println("[WARN] Hikvision time digest challenge was missing realm or nonce");
       return false;
@@ -409,7 +463,7 @@ bool syncFromHikvisionTime()
 
 String makePayload(int position, const String& startTime, const String& endTime)
 {
-  DynamicJsonDocument doc(512);
+  StaticJsonDocument<512> doc;
   JsonObject cond = doc.createNestedObject("AcsEventCond");
 
   cond["searchID"] = makeSearchId();
@@ -425,21 +479,41 @@ String makePayload(int position, const String& startTime, const String& endTime)
   return payload;
 }
 
-int postJson(const String& payload, String* body, String* wwwAuthenticate, const String& authorization = "")
+int postJsonToDoc(const String& payload, JsonDocument& doc, String* wwwAuthenticate, const String& authorization = "")
 {
   HTTPClient http;
   const char* authHeaders[] = {"WWW-Authenticate"};
 
   http.begin(hikvisionUrl);
+  http.setTimeout(HTTP_TIMEOUT_MS);
   http.collectHeaders(authHeaders, 1);
   http.addHeader("Content-Type", "application/json");
   if (authorization.length() > 0) {
     http.addHeader("Authorization", authorization);
   }
 
-  int statusCode = http.POST(payload);
-  *body = http.getString();
+  int statusCode = http.POST((uint8_t*)payload.c_str(), payload.length());
   *wwwAuthenticate = http.header("WWW-Authenticate");
+
+  if (statusCode == HTTP_CODE_OK) {
+    doc.clear();
+    DeserializationError error = deserializeJson(
+      doc,
+      http.getStream(),
+      DeserializationOption::Filter(acsEventFilter)
+    );
+    if (error) {
+      Serial.print("[WARN] JSON parse failed: ");
+      Serial.println(error.c_str());
+      statusCode = -2;
+    }
+  } else if (statusCode > 0 && statusCode != HTTP_CODE_UNAUTHORIZED) {
+    String body = http.getString();
+    if (body.length() > 0) {
+      Serial.println(body);
+    }
+  }
+
   http.end();
 
   return statusCode;
@@ -448,48 +522,66 @@ int postJson(const String& payload, String* body, String* wwwAuthenticate, const
 bool postAcsEventSearch(int position, const String& startTime, const String& endTime, JsonDocument& doc)
 {
   String payload = makePayload(position, startTime, endTime);
-  String body;
   String wwwAuthenticate;
+  int statusCode = -1;
 
-  int statusCode = postJson(payload, &body, &wwwAuthenticate);
+  if (acsDigestChallenge.length() > 0) {
+    String authorization = makeDigestAuthorization(acsDigestChallenge, "POST", hikvisionUri, acsDigestNonceCount);
+    statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate, authorization);
+    if (statusCode == HTTP_CODE_OK) {
+      return true;
+    }
+  }
+
+  if (acsDigestChallenge.length() == 0) {
+    statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate);
+  }
 
   if (statusCode == HTTP_CODE_UNAUTHORIZED) {
-    String authorization = makeDigestAuthorization(wwwAuthenticate, "POST", hikvisionUri);
+    acsDigestChallenge = wwwAuthenticate;
+    acsDigestNonceCount = 0;
+    String authorization = makeDigestAuthorization(acsDigestChallenge, "POST", hikvisionUri, acsDigestNonceCount);
     if (authorization.length() == 0) {
       Serial.println("[WARN] Digest auth challenge was missing realm or nonce");
       return false;
     }
 
-    statusCode = postJson(payload, &body, &wwwAuthenticate, authorization);
+    statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate, authorization);
   }
 
   if (statusCode != HTTP_CODE_OK) {
     Serial.print("[WARN] Hikvision HTTP status ");
     Serial.println(statusCode);
-    if (body.length() > 0) {
-      Serial.println(body);
-    }
-    return false;
-  }
-
-  DeserializationError error = deserializeJson(doc, body);
-  if (error) {
-    Serial.print("[WARN] JSON parse failed: ");
-    Serial.println(error.c_str());
     return false;
   }
 
   return true;
 }
 
-bool hasSeenSerial(const String& serial)
+uint32_t hashText(const char* text)
 {
-  if (serial.length() == 0) {
+  if (text == nullptr || *text == '\0') {
+    return 0;
+  }
+
+  uint32_t hash = 2166136261UL;
+
+  while (*text) {
+    hash ^= (uint8_t)*text++;
+    hash *= 16777619UL;
+  }
+
+  return hash == 0 ? 1 : hash;
+}
+
+bool hasSeenSerialHash(uint32_t serialHash)
+{
+  if (serialHash == 0) {
     return false;
   }
 
   for (size_t i = 0; i < SEEN_SERIAL_COUNT; i++) {
-    if (seenSerials[i] == serial) {
+    if (seenSerialHashes[i] == serialHash) {
       return true;
     }
   }
@@ -497,13 +589,13 @@ bool hasSeenSerial(const String& serial)
   return false;
 }
 
-void rememberSerial(const String& serial)
+void rememberSerialHash(uint32_t serialHash)
 {
-  if (serial.length() == 0) {
+  if (serialHash == 0) {
     return;
   }
 
-  seenSerials[seenSerialIndex] = serial;
+  seenSerialHashes[seenSerialIndex] = serialHash;
   seenSerialIndex = (seenSerialIndex + 1) % SEEN_SERIAL_COUNT;
 }
 
@@ -548,11 +640,12 @@ void handleEvent(const char* result, JsonObject event)
 void processEvents(JsonArray events)
 {
   for (JsonObject event : events) {
-    String serial = event["serialNo"] | "";
-    if (hasSeenSerial(serial)) {
+    const char* serial = event["serialNo"] | "";
+    uint32_t serialHash = hashText(serial);
+    if (hasSeenSerialHash(serialHash)) {
       continue;
     }
-    rememberSerial(serial);
+    rememberSerialHash(serialHash);
 
     const char* result = classifyEvent(event);
     if (result == nullptr) {
@@ -572,13 +665,13 @@ void pollHikvision()
   int totalMatches = 0;
 
   do {
-    DynamicJsonDocument doc(JSON_DOC_CAPACITY);
+    acsEventDoc.clear();
 
-    if (!postAcsEventSearch(position, startTime, endTime, doc)) {
+    if (!postAcsEventSearch(position, startTime, endTime, acsEventDoc)) {
       break;
     }
 
-    JsonObject acsEvent = doc["AcsEvent"].as<JsonObject>();
+    JsonObject acsEvent = acsEventDoc["AcsEvent"].as<JsonObject>();
     JsonArray infoList = acsEvent["InfoList"].as<JsonArray>();
 
     totalMatches = acsEvent["totalMatches"] | infoList.size();
@@ -597,8 +690,10 @@ void pollHikvision()
 
 void setup()
 {
-  Serial.begin(9600);
+  setCpuFrequencyMhz(CPU_FREQ_MHZ);
+  Serial.begin(115200);
   delay(200);
+  initJsonFilter();
 
   pinMode(RELAY_GREEN_PIN, OUTPUT);
   pinMode(RELAY_RED_PIN, OUTPUT);
@@ -631,7 +726,12 @@ void loop()
   updateResultLightTimeout();
 
   if (WiFi.status() != WL_CONNECTED) {
-    connectWiFi();
+    unsigned long reconnectMs = millis();
+    if (reconnectMs - lastWiFiRetryMs >= WIFI_RETRY_INTERVAL_MS) {
+      lastWiFiRetryMs = reconnectMs;
+      connectWiFi();
+    }
+    return;
   }
 
   unsigned long nowMs = millis();
