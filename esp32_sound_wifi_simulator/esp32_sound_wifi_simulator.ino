@@ -28,7 +28,7 @@
 const char* WIFI_SSID = "CHANGE_ME";
 const char* WIFI_PASSWORD = "CHANGE_ME";
 
-const char* HIKVISION_IP = "eiei";
+const char* HIKVISION_IP = "10.3.8.39";
 const char* HIKVISION_USERNAME = "CHANGE_ME";
 const char* HIKVISION_PASSWORD = "CHANGE_ME";
 
@@ -55,9 +55,9 @@ const unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
 const int OVERLAP_SECONDS = 5;
 const int MAX_RESULTS = 20;
 const size_t SEEN_SERIAL_COUNT = 500;
-const int READY_BLINK_COUNT = 3;
-const int READY_BLINK_MS = 250;
-const unsigned long RESULT_LIGHT_MS = 3000;
+const int BLINK_COUNT = 3;
+const int BLINK_MS = 250;
+const unsigned long READY_LIGHT_MS = 3000;
 const uint32_t CPU_FREQ_MHZ = 80;
 const bool ENABLE_WIFI_SLEEP = true;
 
@@ -73,7 +73,6 @@ String hikvisionTimeUri = "/ISAPI/System/time";
 time_t nextStart = 0;
 unsigned long lastPollMs = 0;
 unsigned long lastWiFiRetryMs = 0;
-unsigned long resultLightOffAtMs = 0;
 
 uint32_t seenSerialHashes[SEEN_SERIAL_COUNT];
 size_t seenSerialIndex = 0;
@@ -106,53 +105,44 @@ void allRelayOff()
 {
   digitalWrite(RELAY_GREEN_PIN, RELAY_OFF);
   digitalWrite(RELAY_RED_PIN, RELAY_OFF);
-  resultLightOffAtMs = 0;
+}
+
+void blinkRelays(bool green, bool red)
+{
+  allRelayOff();
+
+  for (int i = 0; i < BLINK_COUNT; i++) {
+    digitalWrite(RELAY_GREEN_PIN, green ? RELAY_ON : RELAY_OFF);
+    digitalWrite(RELAY_RED_PIN, red ? RELAY_ON : RELAY_OFF);
+    delay(BLINK_MS);
+    allRelayOff();
+    if (i + 1 < BLINK_COUNT) {
+      delay(BLINK_MS);
+    }
+  }
 }
 
 void passRelay()
 {
-  Serial.println("PASS / GREEN: Relay 1 ON, Relay 2 OFF");
-  digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
-  digitalWrite(RELAY_RED_PIN, RELAY_OFF);
-  resultLightOffAtMs = millis() + RESULT_LIGHT_MS;
+  Serial.println("PASS / GREEN: blink 3 times, then OFF");
+  blinkRelays(true, false);
 }
 
 void failRelay()
 {
-  Serial.println("FAIL / RED: Relay 1 OFF, Relay 2 ON");
-  digitalWrite(RELAY_GREEN_PIN, RELAY_OFF);
-  digitalWrite(RELAY_RED_PIN, RELAY_ON);
-  resultLightOffAtMs = millis() + RESULT_LIGHT_MS;
-
+  Serial.println("FAIL / RED: blink 3 times, then OFF");
   if (BUZZER_PIN >= 0) {
     tone(BUZZER_PIN, 2500, 500);
   }
+  blinkRelays(false, true);
 }
 
-void updateResultLightTimeout()
-{
-  if (resultLightOffAtMs == 0) {
-    return;
-  }
-
-  if ((long)(millis() - resultLightOffAtMs) >= 0) {
-    allRelayOff();
-  }
-}
-
-void readyBlink()
+void showReadyLights()
 {
   allRelayOff();
-
-  for (int i = 0; i < READY_BLINK_COUNT; i++) {
-    digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
-    digitalWrite(RELAY_RED_PIN, RELAY_ON);
-    delay(READY_BLINK_MS);
-    digitalWrite(RELAY_GREEN_PIN, RELAY_OFF);
-    digitalWrite(RELAY_RED_PIN, RELAY_OFF);
-    delay(READY_BLINK_MS);
-  }
-
+  digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
+  digitalWrite(RELAY_RED_PIN, RELAY_ON);
+  delay(READY_LIGHT_MS);
   allRelayOff();
 }
 
@@ -160,10 +150,10 @@ void printRelayHelp()
 {
   Serial.println();
   Serial.println("Manual relay commands:");
-  Serial.println("  G or 1 = PASS / green");
-  Serial.println("  R or 3 = FAIL / red");
+  Serial.println("  G or 1 = blink green 3 times");
+  Serial.println("  R or 3 = blink red 3 times");
   Serial.println("  O or - = all relays off");
-  Serial.println("  +      = all relays on");
+  Serial.println("  +      = blink both 3 times");
   Serial.println("  0      = show this help");
   Serial.println();
 }
@@ -183,9 +173,8 @@ void handleSerialCommand()
       Serial.println("All relays off");
       allRelayOff();
     } else if (ch == '+') {
-      Serial.println("All relays on");
-      digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
-      digitalWrite(RELAY_RED_PIN, RELAY_ON);
+      Serial.println("Both relays: blink 3 times, then OFF");
+      blinkRelays(true, true);
     }
   }
 }
@@ -203,7 +192,6 @@ bool connectWiFi()
   while (WiFi.status() != WL_CONNECTED && millis() - startMs < WIFI_CONNECT_TIMEOUT_MS) {
     delay(250);
     handleSerialCommand();
-    updateResultLightTimeout();
     Serial.print(".");
   }
 
@@ -716,14 +704,13 @@ void setup()
   Serial.println("========================================");
   Serial.println(" GreenOrRedTBH ESP32 Hikvision Monitor");
   Serial.println("========================================");
-  readyBlink();
+  showReadyLights();
   Serial.println("READY - scan now.");
 }
 
 void loop()
 {
   handleSerialCommand();
-  updateResultLightTimeout();
 
   if (WiFi.status() != WL_CONNECTED) {
     unsigned long reconnectMs = millis();
