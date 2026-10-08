@@ -20,6 +20,9 @@
 #include <HTTPClient.h>
 #include <MD5Builder.h>
 #include <WiFi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/task.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -37,16 +40,18 @@ const char* NTP_SERVER = "pool.ntp.org";
 const char* TZ_INFO = "ICT-7";
 const char* ISO_TIME_OFFSET = "+07:00";
 
-// Optional buzzer. Set to -1 when no buzzer is connected.
-const int BUZZER_PIN = -1;
 
 // Relay wiring from esp32_sound_wifi_simulator test sketch.
 const int RELAY_GREEN_PIN = 23;
 const int RELAY_RED_PIN = 22;
+const int BUZZER_PIN = 21;
 
 // If your relay board is active-low, swap these two values.
 const int RELAY_ON = HIGH;
 const int RELAY_OFF = LOW;
+
+const int BUZZER_FREQUENCY_HZ = 3000;
+const unsigned long DISPLAY_DURATION_MS = 5000;  // Green, red, ready, and buzzer.
 
 const unsigned long POLL_INTERVAL_MS = 1000;
 const uint16_t HTTP_TIMEOUT_MS = 1500;
@@ -55,9 +60,6 @@ const unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
 const int OVERLAP_SECONDS = 5;
 const int MAX_RESULTS = 20;
 const size_t SEEN_SERIAL_COUNT = 500;
-const int BLINK_COUNT = 3;
-const int BLINK_MS = 250;
-const unsigned long READY_LIGHT_MS = 3000;
 const uint32_t CPU_FREQ_MHZ = 80;
 const bool ENABLE_WIFI_SLEEP = true;
 
@@ -73,6 +75,12 @@ String hikvisionTimeUri = "/ISAPI/System/time";
 time_t nextStart = 0;
 unsigned long lastPollMs = 0;
 unsigned long lastWiFiRetryMs = 0;
+unsigned long lastClockRetryMs = 0;
+bool clockReady = false;
+bool monitorReady = false;
+
+enum LightSignal : uint8_t { GREEN_SIGNAL, RED_SIGNAL, BOTH_SIGNAL, READY_SIGNAL, OFF_SIGNAL };
+QueueHandle_t lightQueue;
 
 uint32_t seenSerialHashes[SEEN_SERIAL_COUNT];
 size_t seenSerialIndex = 0;
@@ -105,55 +113,56 @@ void allRelayOff()
 {
   digitalWrite(RELAY_GREEN_PIN, RELAY_OFF);
   digitalWrite(RELAY_RED_PIN, RELAY_OFF);
+  // digitalWrite(SPEAKER, RELAY_OFF);
 }
 
-void blinkRelays(bool green, bool red)
+void lightTask(void*)
 {
-  allRelayOff();
-
-  for (int i = 0; i < BLINK_COUNT; i++) {
-    digitalWrite(RELAY_GREEN_PIN, green ? RELAY_ON : RELAY_OFF);
-    digitalWrite(RELAY_RED_PIN, red ? RELAY_ON : RELAY_OFF);
-    delay(BLINK_MS);
+  LightSignal signal;
+  for (;;) {
+    xQueueReceive(lightQueue, &signal, portMAX_DELAY);
     allRelayOff();
-    if (i + 1 < BLINK_COUNT) {
-      delay(BLINK_MS);
+
+    if (signal != OFF_SIGNAL) {
+      digitalWrite(RELAY_GREEN_PIN,
+                   signal == GREEN_SIGNAL || signal == BOTH_SIGNAL || signal == READY_SIGNAL ? RELAY_ON : RELAY_OFF);
+      digitalWrite(RELAY_RED_PIN,
+                   signal == RED_SIGNAL || signal == BOTH_SIGNAL || signal == READY_SIGNAL ? RELAY_ON : RELAY_OFF);
+      if (signal == RED_SIGNAL) {
+        tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);
+      }
+      vTaskDelay(pdMS_TO_TICKS(DISPLAY_DURATION_MS));
+      if (signal == RED_SIGNAL) noTone(BUZZER_PIN);
     }
+    allRelayOff();
   }
+}
+
+void queueLight(LightSignal signal)
+{
+  xQueueSend(lightQueue, &signal, portMAX_DELAY);
 }
 
 void passRelay()
 {
-  Serial.println("PASS / GREEN: blink 3 times, then OFF");
-  blinkRelays(true, false);
+  Serial.println("PASS / GREEN: run light pattern, then OFF");
+  queueLight(GREEN_SIGNAL);
 }
 
 void failRelay()
 {
-  Serial.println("FAIL / RED: blink 3 times, then OFF");
-  if (BUZZER_PIN >= 0) {
-    tone(BUZZER_PIN, 2500, 500);
-  }
-  blinkRelays(false, true);
-}
-
-void showReadyLights()
-{
-  allRelayOff();
-  digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
-  digitalWrite(RELAY_RED_PIN, RELAY_ON);
-  delay(READY_LIGHT_MS);
-  allRelayOff();
+  Serial.println("FAIL / RED: run light pattern with buzzer, then OFF");
+  queueLight(RED_SIGNAL);
 }
 
 void printRelayHelp()
 {
   Serial.println();
   Serial.println("Manual relay commands:");
-  Serial.println("  G or 1 = blink green 3 times");
-  Serial.println("  R or 3 = blink red 3 times");
+  Serial.println("  G or 1 = run green light pattern");
+  Serial.println("  R or 3 = run red light pattern with buzzer");
   Serial.println("  O or - = all relays off");
-  Serial.println("  +      = blink both 3 times");
+  Serial.println("  +      = run both light patterns");
   Serial.println("  0      = show this help");
   Serial.println();
 }
@@ -171,10 +180,10 @@ void handleSerialCommand()
       failRelay();
     } else if (ch == 'O' || ch == 'o' || ch == '-') {
       Serial.println("All relays off");
-      allRelayOff();
+      queueLight(OFF_SIGNAL);
     } else if (ch == '+') {
-      Serial.println("Both relays: blink 3 times, then OFF");
-      blinkRelays(true, true);
+      Serial.println("Both relays: run light pattern, then OFF");
+      queueLight(BOTH_SIGNAL);
     }
   }
 }
@@ -207,7 +216,7 @@ bool connectWiFi()
   return true;
 }
 
-void syncClock()
+bool syncClock()
 {
   configTzTime(TZ_INFO, NTP_SERVER);
 
@@ -217,7 +226,7 @@ void syncClock()
     if (getLocalTime(&timeInfo, 1000)) {
       Serial.println();
       Serial.println("Time synced from NTP");
-      return;
+      return true;
     }
     Serial.print(".");
   }
@@ -227,10 +236,11 @@ void syncClock()
 
   if (syncFromHikvisionTime()) {
     Serial.println("Time synced from Hikvision");
-    return;
+    return true;
   }
 
-  Serial.println("[WARN] Hikvision time sync failed; continuing without blocking");
+  Serial.println("[WARN] Time sync failed; will retry before polling");
+  return false;
 }
 
 String isoTime(time_t value)
@@ -644,34 +654,47 @@ void processEvents(JsonArray events)
   }
 }
 
-void pollHikvision()
+bool pollHikvision()
 {
   time_t now = time(nullptr);
   String startTime = isoTime(nextStart - OVERLAP_SECONDS);
   String endTime = isoTime(now);
   int position = 0;
   int totalMatches = 0;
+  bool complete = true;
 
   do {
     acsEventDoc.clear();
 
     if (!postAcsEventSearch(position, startTime, endTime, acsEventDoc)) {
+      complete = false;
       break;
     }
 
     JsonObject acsEvent = acsEventDoc["AcsEvent"].as<JsonObject>();
     JsonArray infoList = acsEvent["InfoList"].as<JsonArray>();
-
     totalMatches = acsEvent["totalMatches"] | infoList.size();
-    processEvents(infoList);
+    if (acsEvent.isNull() || (infoList.isNull() && totalMatches > 0)) {
+      Serial.println("[WARN] Hikvision response is missing event data");
+      complete = false;
+      break;
+    }
+
+    if (!infoList.isNull()) {
+      processEvents(infoList);
+    }
 
     position += infoList.size();
     if (infoList.size() == 0) {
+      complete = position >= totalMatches;
       break;
     }
   } while (position < totalMatches);
 
-  nextStart = now;
+  if (complete) {
+    nextStart = now;
+  }
+  return complete;
 }
 
 // ------------------------- Arduino lifecycle -------------------------
@@ -687,25 +710,27 @@ void setup()
   pinMode(RELAY_RED_PIN, OUTPUT);
   allRelayOff();
 
+  lightQueue = xQueueCreate(32, sizeof(LightSignal));
+  if (lightQueue == nullptr || xTaskCreate(lightTask, "lights", 3072, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("[ERROR] Could not start relay task");
+    while (true) delay(1000);
+  }
+
   if (BUZZER_PIN >= 0) {
     pinMode(BUZZER_PIN, OUTPUT);
   }
 
   printRelayHelp();
-  connectWiFi();
 
   hikvisionUrl = "http://" + String(HIKVISION_IP) + "/ISAPI/AccessControl/AcsEvent?format=json";
   hikvisionTimeUrl = "http://" + String(HIKVISION_IP) + "/ISAPI/System/time";
 
-  syncClock();
-  nextStart = time(nullptr);
+  connectWiFi();
 
   Serial.println();
   Serial.println("========================================");
   Serial.println(" GreenOrRedTBH ESP32 Hikvision Monitor");
   Serial.println("========================================");
-  showReadyLights();
-  Serial.println("READY - scan now.");
 }
 
 void loop()
@@ -713,6 +738,7 @@ void loop()
   handleSerialCommand();
 
   if (WiFi.status() != WL_CONNECTED) {
+    monitorReady = false;
     unsigned long reconnectMs = millis();
     if (reconnectMs - lastWiFiRetryMs >= WIFI_RETRY_INTERVAL_MS) {
       lastWiFiRetryMs = reconnectMs;
@@ -721,9 +747,26 @@ void loop()
     return;
   }
 
+  if (!clockReady) {
+    unsigned long retryMs = millis();
+    if (lastClockRetryMs != 0 && retryMs - lastClockRetryMs < WIFI_RETRY_INTERVAL_MS) {
+      return;
+    }
+    lastClockRetryMs = retryMs;
+    if (!syncClock()) {
+      return;
+    }
+    clockReady = true;
+    nextStart = time(nullptr);
+  }
+
   unsigned long nowMs = millis();
   if (nowMs - lastPollMs >= POLL_INTERVAL_MS) {
     lastPollMs = nowMs;
-    pollHikvision();
+    if (pollHikvision() && !monitorReady) {
+      monitorReady = true;
+      queueLight(READY_SIGNAL);
+      Serial.println("READY - scan now.");
+    }
   }
 }
