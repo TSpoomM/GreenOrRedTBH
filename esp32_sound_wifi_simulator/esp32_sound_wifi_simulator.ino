@@ -615,7 +615,7 @@ const char* classifyEvent(JsonObject event)
   return nullptr;
 }
 
-void handleEvent(const char* result, JsonObject event)
+void handleEvent(const char* result, JsonObject event, const String& eventKey)
 {
   const char* employeeId = event["employeeNoString"] | "UNKNOWN";
   const char* name = event["name"] | "UNKNOWN";
@@ -626,7 +626,9 @@ void handleEvent(const char* result, JsonObject event)
   Serial.print(" | ");
   Serial.print(result);
   Serial.print(" | ");
-  Serial.println(isoTime(time(nullptr)));
+  Serial.print(isoTime(time(nullptr)));
+  Serial.print(" | serialNo=");
+  Serial.println(eventKey);
 
   if (strcmp(result, "PASS") == 0) {
     passRelay();
@@ -638,8 +640,15 @@ void handleEvent(const char* result, JsonObject event)
 void processEvents(JsonArray events)
 {
   for (JsonObject event : events) {
-    const char* serial = event["serialNo"] | "";
-    uint32_t serialHash = hashText(serial);
+    String eventKey;
+    JsonVariant serial = event["serialNo"];
+    if (serial.isNull()) {
+      // Fall back to the filtered event if the device omits serialNo.
+      serializeJson(event, eventKey);
+    } else {
+      serializeJson(serial, eventKey);
+    }
+    uint32_t serialHash = hashText(eventKey.c_str());
     if (hasSeenSerialHash(serialHash)) {
       continue;
     }
@@ -650,7 +659,7 @@ void processEvents(JsonArray events)
       continue;
     }
 
-    handleEvent(result, event);
+    handleEvent(result, event, eventKey);
   }
 }
 
