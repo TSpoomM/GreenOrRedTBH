@@ -1,33 +1,20 @@
-/*
-  GreenOrRedTBH - ESP32 all-in-one Hikvision face scan monitor
-
-  This sketch replaces the Python app for normal operation:
-  - connects the ESP32 to WiFi
-  - polls Hikvision /ISAPI/AccessControl/AcsEvent
-  - classifies major=5, minor=75 as PASS and minor=76 as FAIL
-  - drives relay outputs directly
-
-  Relay pins came from the original relay test sketch:
-  - GPIO 23 = Relay 1 = Green / PASS
-  - GPIO 22 = Relay 2 = Red / FAIL
-
-  Arduino libraries:
-  - ESP32 board package
-  - ArduinoJson
-*/
+#include <Wire.h>
+#include <LiquidCrystal_PCF8574.h>
 
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <MD5Builder.h>
 #include <WiFi.h>
+#include <esp_task_wdt.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
+#include <stdlib.h>
 #include <sys/time.h>
 #include <time.h>
 
 // ------------------------- User config -------------------------
-
 const char* WIFI_SSID = "CHANGE_ME";
 const char* WIFI_PASSWORD = "CHANGE_ME";
 
@@ -35,33 +22,61 @@ const char* HIKVISION_IP = "10.3.8.39";
 const char* HIKVISION_USERNAME = "CHANGE_ME";
 const char* HIKVISION_PASSWORD = "CHANGE_ME";
 
-// Bangkok / Thailand time. Change both values if the device is elsewhere.
-const char* NTP_SERVER = "pool.ntp.org";
+// Match the Hikvision device's local timezone. Change both values if it is elsewhere.
 const char* TZ_INFO = "ICT-7";
 const char* ISO_TIME_OFFSET = "+07:00";
 
-
-// Relay wiring from esp32_sound_wifi_simulator test sketch.
-const int RELAY_GREEN_PIN = 23;
-const int RELAY_RED_PIN = 22;
+// FIX 1: GPIO 34/35 are input-only on ESP32, so the relays moved to 16/17.
+// (Do not use 16/17 on ESP32-WROVER or modules with PSRAM - they are used by the PSRAM.)
+const int RELAY_GREEN_PIN = 16;
+const int RELAY_RED_PIN = 17;
 const int BUZZER_PIN = 21;
+const int LCD_SDA_PIN = 25;
+const int LCD_SCL_PIN = 26;
+LiquidCrystal_PCF8574 lcd(0x27);
 
 // If your relay board is active-low, swap these two values.
 const int RELAY_ON = HIGH;
 const int RELAY_OFF = LOW;
 
 const int BUZZER_FREQUENCY_HZ = 3000;
-const unsigned long DISPLAY_DURATION_MS = 5000;  // Green, red, ready, and buzzer.
+const unsigned long READY_DURATION_MS = 5000;
+const int SCAN_BLINK_COUNT = 5;
+const int SCAN_BLINK_MS = 250;  // Time on and time off between flashes.
 
 const unsigned long POLL_INTERVAL_MS = 1000;
-const uint16_t HTTP_TIMEOUT_MS = 1500;
+// Hikvision can take 1-3 s to answer an event search, so 1.5 s was too short (-1 / -11 errors).
+const uint16_t HTTP_TIMEOUT_MS = 4000;
+
+// Print one diagnostic line per poll (RSSI + camera response time) and a summary every N polls.
+const bool ENABLE_POLL_LOG = true;
+const int STATS_EVERY_POLLS = 60;
 const unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
 const unsigned long WIFI_RETRY_INTERVAL_MS = 5000;
 const int OVERLAP_SECONDS = 5;
 const int MAX_RESULTS = 20;
 const size_t SEEN_SERIAL_COUNT = 500;
-const uint32_t CPU_FREQ_MHZ = 80;
-const bool ENABLE_WIFI_SLEEP = true;
+const uint32_t CPU_FREQ_MHZ = 160;      // 80 was slowing down WiFi/HTTP
+const bool ENABLE_WIFI_SLEEP = false;   // power-save adds latency and causes timeouts
+
+// FIX 3: watchdog - restart the board if loop() does not respond for this long.
+const uint32_t WDT_TIMEOUT_S = 30;
+
+// FIX 4: when the network/camera was down, go back at most this far to fetch missed events.
+const int MAX_CATCHUP_SECONDS = 30;
+
+// FIX 5: re-sync the ESP32 clock from the camera periodically.
+const unsigned long CLOCK_RESYNC_INTERVAL_MS = 3600000UL;  // 1 hour
+const unsigned long CLOCK_RESYNC_RETRY_MS = 60000UL;       // retry after a failed re-sync
+
+// FIX 6: escalation when the camera keeps failing.
+const int FAILS_RESET_AUTH = 10;       // clear digest challenges every N consecutive failures
+const int FAILS_RECONNECT_WIFI = 30;   // force a WiFi reconnect every N consecutive failures
+const int FAILS_RESTART = 60;          // restart the board
+
+// Heap guard (String usage fragments the heap over time).
+const unsigned long HEAP_CHECK_INTERVAL_MS = 30000;
+const uint32_t HEAP_MIN_FREE_BYTES = 20000;
 
 // JSON capacity depends on the number and size of events returned per poll.
 const size_t JSON_DOC_CAPACITY = 8192;
@@ -76,8 +91,15 @@ time_t nextStart = 0;
 unsigned long lastPollMs = 0;
 unsigned long lastWiFiRetryMs = 0;
 unsigned long lastClockRetryMs = 0;
+unsigned long clockSyncDueMs = 0;
+unsigned long lastHeapCheckMs = 0;
+int consecutivePollFails = 0;
 bool clockReady = false;
 bool monitorReady = false;
+bool wifiWasConnected = false;
+char statusLine1[17] = "Starting...";
+char statusLine2[17] = "OUTPUTS OFF";
+SemaphoreHandle_t lcdMutex;
 
 enum LightSignal : uint8_t { GREEN_SIGNAL, RED_SIGNAL, BOTH_SIGNAL, READY_SIGNAL, OFF_SIGNAL };
 QueueHandle_t lightQueue;
@@ -91,7 +113,44 @@ String timeDigestChallenge;
 uint32_t acsDigestNonceCount = 0;
 uint32_t timeDigestNonceCount = 0;
 
+// Persistent HTTP client for event polling so the TCP connection can be reused (keep-alive).
+HTTPClient acsHttp;
+
+// Diagnostics for the last request / rolling stats.
+int lastHttpStatus = 0;
+unsigned long lastPostMs = 0;          // time until the camera answered (headers received)
+unsigned long lastParseMs = 0;         // time spent reading/parsing the JSON body
+unsigned long lastRequestTotalMs = 0;  // whole request incl. digest retry
+unsigned long statPolls = 0;
+unsigned long statFails = 0;
+unsigned long statOkSumMs = 0;
+unsigned long statOkMaxMs = 0;
+unsigned long statOkCount = 0;
+
 bool syncFromHikvisionTime();
+
+// ------------------------- Watchdog -------------------------
+
+void initWatchdog()
+{
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3
+  esp_task_wdt_config_t cfg;
+  cfg.timeout_ms = WDT_TIMEOUT_S * 1000;
+  cfg.idle_core_mask = 0;  // do not watch the idle tasks, only our loop
+  cfg.trigger_panic = true;
+  if (esp_task_wdt_init(&cfg) == ESP_ERR_INVALID_STATE) {
+    esp_task_wdt_reconfigure(&cfg);  // already initialised by the core
+  }
+#else
+  esp_task_wdt_init(WDT_TIMEOUT_S, true);
+#endif
+  esp_task_wdt_add(NULL);  // watch the current (loop) task
+}
+
+inline void feedWatchdog()
+{
+  esp_task_wdt_reset();
+}
 
 void initJsonFilter()
 {
@@ -113,7 +172,43 @@ void allRelayOff()
 {
   digitalWrite(RELAY_GREEN_PIN, RELAY_OFF);
   digitalWrite(RELAY_RED_PIN, RELAY_OFF);
-  // digitalWrite(SPEAKER, RELAY_OFF);
+}
+
+void writeLcd(const char* result, const char* outputs)
+{
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print(result);
+  lcd.setCursor(0, 1);
+  lcd.print(outputs);
+}
+
+void showLcd(const char* result, const char* outputs)
+{
+  if (xSemaphoreTake(lcdMutex, portMAX_DELAY) == pdTRUE) {
+    writeLcd(result, outputs);
+    xSemaphoreGive(lcdMutex);
+  }
+}
+
+void showStatus(const char* line1, const char* line2)
+{
+  if (xSemaphoreTake(lcdMutex, portMAX_DELAY) == pdTRUE) {
+    if (strncmp(statusLine1, line1, 16) != 0 || strncmp(statusLine2, line2, 16) != 0) {
+      snprintf(statusLine1, sizeof(statusLine1), "%.16s", line1);
+      snprintf(statusLine2, sizeof(statusLine2), "%.16s", line2);
+      writeLcd(statusLine1, statusLine2);
+    }
+    xSemaphoreGive(lcdMutex);
+  }
+}
+
+void restoreStatus()
+{
+  if (xSemaphoreTake(lcdMutex, portMAX_DELAY) == pdTRUE) {
+    writeLcd(statusLine1, statusLine2);
+    xSemaphoreGive(lcdMutex);
+  }
 }
 
 void lightTask(void*)
@@ -121,37 +216,67 @@ void lightTask(void*)
   LightSignal signal;
   for (;;) {
     xQueueReceive(lightQueue, &signal, portMAX_DELAY);
-    allRelayOff();
-
-    if (signal != OFF_SIGNAL) {
-      digitalWrite(RELAY_GREEN_PIN,
-                   signal == GREEN_SIGNAL || signal == BOTH_SIGNAL || signal == READY_SIGNAL ? RELAY_ON : RELAY_OFF);
-      digitalWrite(RELAY_RED_PIN,
-                   signal == RED_SIGNAL || signal == BOTH_SIGNAL || signal == READY_SIGNAL ? RELAY_ON : RELAY_OFF);
-      if (signal == RED_SIGNAL) {
-        tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);
-      }
-      vTaskDelay(pdMS_TO_TICKS(DISPLAY_DURATION_MS));
-      if (signal == RED_SIGNAL) noTone(BUZZER_PIN);
+    if (signal == GREEN_SIGNAL) {
+      showLcd("PASS", "GREEN LED x5");
+    } else if (signal == RED_SIGNAL) {
+      showLcd("FAIL", "RED+BUZZER x5");
+    } else if (signal == READY_SIGNAL) {
+      showLcd("READY", "RED+GREEN+BUZZ");
+    } else if (signal == BOTH_SIGNAL) {
+      showLcd("TEST", "RED+GREEN x5");
+    } else {
+      restoreStatus();
     }
     allRelayOff();
+    noTone(BUZZER_PIN);
+
+    if (signal == READY_SIGNAL) {
+      digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
+      digitalWrite(RELAY_RED_PIN, RELAY_ON);
+      tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);
+      vTaskDelay(pdMS_TO_TICKS(READY_DURATION_MS));
+    } else if (signal != OFF_SIGNAL) {
+      for (int i = 0; i < SCAN_BLINK_COUNT; i++) {
+        digitalWrite(RELAY_GREEN_PIN,
+                     signal == GREEN_SIGNAL || signal == BOTH_SIGNAL ? RELAY_ON : RELAY_OFF);
+        digitalWrite(RELAY_RED_PIN,
+                     signal == RED_SIGNAL || signal == BOTH_SIGNAL ? RELAY_ON : RELAY_OFF);
+        if (signal == RED_SIGNAL) {
+          tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);
+        }
+        vTaskDelay(pdMS_TO_TICKS(SCAN_BLINK_MS));
+        if (signal == RED_SIGNAL) {
+          noTone(BUZZER_PIN);
+        }
+        allRelayOff();
+        if (i + 1 < SCAN_BLINK_COUNT) {
+          vTaskDelay(pdMS_TO_TICKS(SCAN_BLINK_MS));
+        }
+      }
+    }
+    noTone(BUZZER_PIN);
+    allRelayOff();
+    restoreStatus();
   }
 }
 
+// FIX 2: never block loop() - if the queue is full, drop the signal instead of hanging.
 void queueLight(LightSignal signal)
 {
-  xQueueSend(lightQueue, &signal, portMAX_DELAY);
+  if (xQueueSend(lightQueue, &signal, 0) != pdTRUE) {
+    Serial.println("[WARN] Light queue full; signal dropped");
+  }
 }
 
 void passRelay()
 {
-  Serial.println("PASS / GREEN: run light pattern, then OFF");
+  Serial.println("PASS / GREEN: blink 5 times, then OFF");
   queueLight(GREEN_SIGNAL);
 }
 
 void failRelay()
 {
-  Serial.println("FAIL / RED: run light pattern with buzzer, then OFF");
+  Serial.println("FAIL / RED: blink with buzzer 5 times, then OFF");
   queueLight(RED_SIGNAL);
 }
 
@@ -159,10 +284,10 @@ void printRelayHelp()
 {
   Serial.println();
   Serial.println("Manual relay commands:");
-  Serial.println("  G or 1 = run green light pattern");
-  Serial.println("  R or 3 = run red light pattern with buzzer");
+  Serial.println("  G or 1 = blink green 5 times");
+  Serial.println("  R or 3 = blink red with buzzer 5 times");
   Serial.println("  O or - = all relays off");
-  Serial.println("  +      = run both light patterns");
+  Serial.println("  +      = blink both 5 times");
   Serial.println("  0      = show this help");
   Serial.println();
 }
@@ -182,7 +307,7 @@ void handleSerialCommand()
       Serial.println("All relays off");
       queueLight(OFF_SIGNAL);
     } else if (ch == '+') {
-      Serial.println("Both relays: run light pattern, then OFF");
+      Serial.println("Both relays: blink 5 times, then OFF");
       queueLight(BOTH_SIGNAL);
     }
   }
@@ -190,16 +315,33 @@ void handleSerialCommand()
 
 // ------------------------- WiFi and time -------------------------
 
-bool connectWiFi()
+const char* wifiErrorText(wl_status_t status)
 {
+  switch (status) {
+    case WL_NO_SSID_AVAIL: return "SSID not found";
+    case WL_CONNECT_FAILED: return "Auth failed";
+    case WL_CONNECTION_LOST: return "Signal lost";
+    default: return "Connect timeout";
+  }
+}
+
+bool connectWiFi(bool reconnecting = false)
+{
+  showStatus(reconnecting ? "WiFi reconnect" : "Connecting WiFi", WIFI_SSID);
+
+  // FIX 7: clean reconnect - drop the old attempt before starting a new one.
+  WiFi.disconnect(true);
+  delay(100);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(ENABLE_WIFI_SLEEP);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   Serial.print("Connecting to WiFi");
   unsigned long startMs = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - startMs < WIFI_CONNECT_TIMEOUT_MS) {
     delay(250);
+    feedWatchdog();
     handleSerialCommand();
     Serial.print(".");
   }
@@ -207,39 +349,30 @@ bool connectWiFi()
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println();
     Serial.println("[WARN] WiFi connect timeout; will retry");
+    showStatus("WiFi failed", wifiErrorText(WiFi.status()));
+    lastWiFiRetryMs = millis();
     return false;
   }
 
   Serial.println();
   Serial.print("WiFi connected: ");
   Serial.println(WiFi.localIP());
+  wifiWasConnected = true;
+  showStatus("WiFi connected", WiFi.localIP().toString().c_str());
   return true;
 }
 
 bool syncClock()
 {
-  configTzTime(TZ_INFO, NTP_SERVER);
-
-  Serial.print("Syncing time");
-  struct tm timeInfo;
-  for (int i = 0; i < 10; i++) {
-    if (getLocalTime(&timeInfo, 1000)) {
-      Serial.println();
-      Serial.println("Time synced from NTP");
-      return true;
-    }
-    Serial.print(".");
-  }
-
-  Serial.println();
-  Serial.println("[WARN] NTP failed; trying Hikvision device time");
+  showStatus("Syncing time", "Hikvision camera");
 
   if (syncFromHikvisionTime()) {
     Serial.println("Time synced from Hikvision");
     return true;
   }
 
-  Serial.println("[WARN] Time sync failed; will retry before polling");
+  Serial.println("[WARN] Hikvision time sync failed; will retry before polling");
+  showStatus("Camera time err", "Retrying in 5s");
   return false;
 }
 
@@ -403,6 +536,7 @@ int getText(const String& url, const String& uri, String* body, String* wwwAuthe
   const char* authHeaders[] = {"WWW-Authenticate"};
 
   http.begin(url);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.collectHeaders(authHeaders, 1);
   if (authorization.length() > 0) {
@@ -479,10 +613,12 @@ String makePayload(int position, const String& startTime, const String& endTime)
 
 int postJsonToDoc(const String& payload, JsonDocument& doc, String* wwwAuthenticate, const String& authorization = "")
 {
-  HTTPClient http;
+  HTTPClient& http = acsHttp;  // persistent client -> connection can be reused
   const char* authHeaders[] = {"WWW-Authenticate"};
 
+  http.setReuse(true);
   http.begin(hikvisionUrl);
+  http.setConnectTimeout(HTTP_TIMEOUT_MS);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.collectHeaders(authHeaders, 1);
   http.addHeader("Content-Type", "application/json");
@@ -490,16 +626,21 @@ int postJsonToDoc(const String& payload, JsonDocument& doc, String* wwwAuthentic
     http.addHeader("Authorization", authorization);
   }
 
+  unsigned long postStartMs = millis();
   int statusCode = http.POST((uint8_t*)payload.c_str(), payload.length());
+  lastPostMs = millis() - postStartMs;
+  lastParseMs = 0;
   *wwwAuthenticate = http.header("WWW-Authenticate");
 
   if (statusCode == HTTP_CODE_OK) {
+    unsigned long parseStartMs = millis();
     doc.clear();
     DeserializationError error = deserializeJson(
       doc,
       http.getStream(),
       DeserializationOption::Filter(acsEventFilter)
     );
+    lastParseMs = millis() - parseStartMs;
     if (error) {
       Serial.print("[WARN] JSON parse failed: ");
       Serial.println(error.c_str());
@@ -512,12 +653,16 @@ int postJsonToDoc(const String& payload, JsonDocument& doc, String* wwwAuthentic
     }
   }
 
+  lastHttpStatus = statusCode;
+  if (statusCode != HTTP_CODE_OK) {
+    http.setReuse(false);  // close the socket after any error so the next try starts clean
+  }
   http.end();
 
   return statusCode;
 }
 
-bool postAcsEventSearch(int position, const String& startTime, const String& endTime, JsonDocument& doc)
+bool postAcsEventSearchInner(int position, const String& startTime, const String& endTime, JsonDocument& doc)
 {
   String payload = makePayload(position, startTime, endTime);
   String wwwAuthenticate;
@@ -550,10 +695,63 @@ bool postAcsEventSearch(int position, const String& startTime, const String& end
   if (statusCode != HTTP_CODE_OK) {
     Serial.print("[WARN] Hikvision HTTP status ");
     Serial.println(statusCode);
+    char detail[17];
+    snprintf(detail, sizeof(detail), "HTTP status %d", statusCode);
+    showStatus("Camera API error", detail);
     return false;
   }
 
   return true;
+}
+
+// Wrapper that measures how long the whole camera request took (incl. digest retry).
+bool postAcsEventSearch(int position, const String& startTime, const String& endTime, JsonDocument& doc)
+{
+  unsigned long t0 = millis();
+  bool ok = postAcsEventSearchInner(position, startTime, endTime, doc);
+  lastRequestTotalMs = millis() - t0;
+  return ok;
+}
+
+// One diagnostic line per poll + a summary every STATS_EVERY_POLLS polls.
+void logPoll(bool ok, int pages, int totalMatches, unsigned long pollTotalMs)
+{
+  statPolls++;
+  if (ok) {
+    statOkCount++;
+    statOkSumMs += lastRequestTotalMs;
+    if (lastRequestTotalMs > statOkMaxMs) {
+      statOkMaxMs = lastRequestTotalMs;
+    }
+  } else {
+    statFails++;
+  }
+
+  if (!ENABLE_POLL_LOG) {
+    return;
+  }
+
+  if (ok) {
+    Serial.printf("[POLL] t=%lus OK   rssi=%d dBm | camera=%lu ms (reply %lu + parse %lu) | poll=%lu ms | pages=%d events=%d | heap=%lu\n",
+                  millis() / 1000, WiFi.RSSI(), lastRequestTotalMs, lastPostMs, lastParseMs,
+                  pollTotalMs, pages, totalMatches, (unsigned long)ESP.getFreeHeap());
+  } else {
+    // status -1 = connect failed/refused, -11 = read timeout, -2 = JSON parse error
+    Serial.printf("[POLL] t=%lus FAIL status=%d rssi=%d dBm | waited=%lu ms | consecutive fails=%d | heap=%lu\n",
+                  millis() / 1000, lastHttpStatus, WiFi.RSSI(), lastRequestTotalMs,
+                  consecutivePollFails + 1, (unsigned long)ESP.getFreeHeap());
+  }
+
+  if (statPolls >= (unsigned long)STATS_EVERY_POLLS) {
+    unsigned long avgMs = statOkCount > 0 ? statOkSumMs / statOkCount : 0;
+    Serial.printf("[STATS] last %lu polls: ok=%lu fail=%lu | camera avg=%lu ms max=%lu ms | rssi=%d dBm\n",
+                  statPolls, statOkCount, statFails, avgMs, statOkMaxMs, WiFi.RSSI());
+    statPolls = 0;
+    statFails = 0;
+    statOkSumMs = 0;
+    statOkMaxMs = 0;
+    statOkCount = 0;
+  }
 }
 
 uint32_t hashText(const char* text)
@@ -666,13 +864,27 @@ void processEvents(JsonArray events)
 bool pollHikvision()
 {
   time_t now = time(nullptr);
+
+  // FIX 4: keep nextStart across outages so missed events are fetched,
+  // but never reach back further than MAX_CATCHUP_SECONDS (avoids a burst of old alarms).
+  if (nextStart > now) {
+    nextStart = now;  // clock was moved back by a re-sync
+  }
+  if (now - nextStart > MAX_CATCHUP_SECONDS) {
+    Serial.println("[INFO] Long gap since last poll; limiting catch-up window");
+    nextStart = now - MAX_CATCHUP_SECONDS;
+  }
+
   String startTime = isoTime(nextStart - OVERLAP_SECONDS);
   String endTime = isoTime(now);
   int position = 0;
   int totalMatches = 0;
   bool complete = true;
+  int pages = 0;
+  unsigned long pollStartMs = millis();
 
   do {
+    feedWatchdog();
     acsEventDoc.clear();
 
     if (!postAcsEventSearch(position, startTime, endTime, acsEventDoc)) {
@@ -680,11 +892,13 @@ bool pollHikvision()
       break;
     }
 
+    pages++;
     JsonObject acsEvent = acsEventDoc["AcsEvent"].as<JsonObject>();
     JsonArray infoList = acsEvent["InfoList"].as<JsonArray>();
     totalMatches = acsEvent["totalMatches"] | infoList.size();
     if (acsEvent.isNull() || (infoList.isNull() && totalMatches > 0)) {
       Serial.println("[WARN] Hikvision response is missing event data");
+      showStatus("Camera API error", "Missing event data");
       complete = false;
       break;
     }
@@ -702,8 +916,39 @@ bool pollHikvision()
 
   if (complete) {
     nextStart = now;
+    showStatus("Monitoring", "Scan ready");
   }
+  logPoll(complete, pages, totalMatches, millis() - pollStartMs);
   return complete;
+}
+
+// FIX 6: escalate when the camera keeps failing.
+void handlePollFailure()
+{
+  consecutivePollFails++;
+  Serial.print("[WARN] Consecutive poll failures: ");
+  Serial.println(consecutivePollFails);
+
+  if (consecutivePollFails % FAILS_RESET_AUTH == 0) {
+    Serial.println("[WARN] Resetting digest auth state");
+    acsDigestChallenge = "";
+    timeDigestChallenge = "";
+    acsDigestNonceCount = 0;
+    timeDigestNonceCount = 0;
+    monitorReady = false;  // play the READY signal again once the camera recovers
+  }
+
+  if (consecutivePollFails >= FAILS_RESTART) {
+    Serial.println("[ERROR] Camera unreachable too long; restarting board");
+    showStatus("Restarting...", "Camera offline");
+    delay(500);
+    ESP.restart();
+  }
+
+  if (consecutivePollFails % FAILS_RECONNECT_WIFI == 0) {
+    Serial.println("[WARN] Forcing WiFi reconnect");
+    WiFi.disconnect(true);  // loop() will notice and reconnect
+  }
 }
 
 // ------------------------- Arduino lifecycle -------------------------
@@ -714,25 +959,41 @@ void setup()
   Serial.begin(115200);
   delay(200);
   initJsonFilter();
+  setenv("TZ", TZ_INFO, 1);
+  tzset();
+
+  Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
+  lcd.begin(16, 2);
+  lcd.setBacklight(255);
+  lcdMutex = xSemaphoreCreateMutex();
+  if (lcdMutex == nullptr) {
+    Serial.println("[ERROR] Could not create LCD mutex");
+    while (true) delay(1000);
+  }
+  showLcd("Waiting...", "OUTPUTS OFF");
 
   pinMode(RELAY_GREEN_PIN, OUTPUT);
   pinMode(RELAY_RED_PIN, OUTPUT);
   allRelayOff();
 
-  lightQueue = xQueueCreate(32, sizeof(LightSignal));
-  if (lightQueue == nullptr || xTaskCreate(lightTask, "lights", 3072, nullptr, 1, nullptr) != pdPASS) {
-    Serial.println("[ERROR] Could not start relay task");
-    while (true) delay(1000);
-  }
-
   if (BUZZER_PIN >= 0) {
     pinMode(BUZZER_PIN, OUTPUT);
+  }
+
+  lightQueue = xQueueCreate(32, sizeof(LightSignal));
+  // Stack raised from 3072 to 4096 for headroom with I2C/LCD calls.
+  if (lightQueue == nullptr || xTaskCreate(lightTask, "lights", 4096, nullptr, 1, nullptr) != pdPASS) {
+    Serial.println("[ERROR] Could not start relay task");
+    while (true) delay(1000);
   }
 
   printRelayHelp();
 
   hikvisionUrl = "http://" + String(HIKVISION_IP) + "/ISAPI/AccessControl/AcsEvent?format=json";
   hikvisionTimeUrl = "http://" + String(HIKVISION_IP) + "/ISAPI/System/time";
+
+  WiFi.persistent(false);  // do not write WiFi credentials to flash on every connect
+  initWatchdog();
 
   connectWiFi();
 
@@ -744,14 +1005,32 @@ void setup()
 
 void loop()
 {
+  feedWatchdog();
   handleSerialCommand();
+
+  // Heap guard: restart before fragmentation makes the board unstable.
+  if (millis() - lastHeapCheckMs >= HEAP_CHECK_INTERVAL_MS) {
+    lastHeapCheckMs = millis();
+    if (ESP.getFreeHeap() < HEAP_MIN_FREE_BYTES) {
+      Serial.println("[ERROR] Low heap; restarting board");
+      showStatus("Low memory", "Restarting...");
+      delay(500);
+      ESP.restart();
+    }
+  }
 
   if (WiFi.status() != WL_CONNECTED) {
     monitorReady = false;
+    clockReady = false;
+    lastClockRetryMs = 0;
+    if (wifiWasConnected) {
+      wifiWasConnected = false;
+      lastWiFiRetryMs = millis();
+      showStatus("WiFi lost", "Retrying in 5s");
+    }
     unsigned long reconnectMs = millis();
     if (reconnectMs - lastWiFiRetryMs >= WIFI_RETRY_INTERVAL_MS) {
-      lastWiFiRetryMs = reconnectMs;
-      connectWiFi();
+      connectWiFi(true);
     }
     return;
   }
@@ -766,16 +1045,36 @@ void loop()
       return;
     }
     clockReady = true;
-    nextStart = time(nullptr);
+    clockSyncDueMs = millis() + CLOCK_RESYNC_INTERVAL_MS;
+    // FIX 4: only set the start time the very first time; after an outage
+    // keep the old value so pollHikvision() can catch up on missed events.
+    if (nextStart == 0) {
+      nextStart = time(nullptr);
+    }
+  }
+
+  // FIX 5: periodic clock re-sync so drift never builds up over days.
+  if ((long)(millis() - clockSyncDueMs) >= 0) {
+    if (syncFromHikvisionTime()) {
+      Serial.println("Clock re-synced from Hikvision");
+      clockSyncDueMs = millis() + CLOCK_RESYNC_INTERVAL_MS;
+    } else {
+      clockSyncDueMs = millis() + CLOCK_RESYNC_RETRY_MS;
+    }
   }
 
   unsigned long nowMs = millis();
   if (nowMs - lastPollMs >= POLL_INTERVAL_MS) {
     lastPollMs = nowMs;
-    if (pollHikvision() && !monitorReady) {
-      monitorReady = true;
-      queueLight(READY_SIGNAL);
-      Serial.println("READY - scan now.");
+    if (pollHikvision()) {
+      consecutivePollFails = 0;
+      if (!monitorReady) {
+        monitorReady = true;
+        queueLight(READY_SIGNAL);
+        Serial.println("READY - scan now.");
+      }
+    } else {
+      handlePollFailure();
     }
   }
 }
