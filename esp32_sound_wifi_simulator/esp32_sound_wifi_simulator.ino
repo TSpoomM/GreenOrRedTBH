@@ -30,7 +30,7 @@ const char* WIFI_PASSWORD = "CHANGE_ME";
 const char* MDNS_NAME = "tbh-cam";               // -> http://tbh-cam.local (web log)
 const char* OTA_PASSWORD = "CHANGE_ME";           // password for firmware upload over WiFi
 // WIFI_POWER_8_5dBm / 11dBm / 13dBm / 15dBm / 17dBm / 19_5dBm (max)
-const wifi_power_t WIFI_TX_POWER = WIFI_POWER_11dBm;
+const wifi_power_t WIFI_TX_POWER = WIFI_POWER_15dBm;
 
 // Camera IP:
 //  ""             -> the board searches the WiFi for the camera and remembers it (recommended)
@@ -66,7 +66,8 @@ const int SCAN_BLINK_MS = 250;  // Time on and time off between flashes.
 
 const unsigned long POLL_INTERVAL_MS = 1000;
 // Hikvision can take 1-3 s to answer an event search.
-const uint16_t HTTP_TIMEOUT_MS = 4000;
+const uint16_t HTTP_TIMEOUT_MS = 2500;          // camera normally answers in ~0.1 s
+const uint16_t HTTP_CONNECT_TIMEOUT_MS = 1500;
 
 // Print one diagnostic line per poll (camera RSSI + response time) and a summary every N polls.
 const bool ENABLE_POLL_LOG = true;
@@ -81,7 +82,7 @@ const uint32_t CPU_FREQ_MHZ = 160;
 const uint32_t WDT_TIMEOUT_S = 30;
 
 // When the camera was unreachable, go back at most this far to fetch missed events.
-const int MAX_CATCHUP_SECONDS = 30;
+const int MAX_CATCHUP_SECONDS = 60;  // covers a self-restart (~30 s) without losing scans
 
 // Re-sync the ESP32 clock from the camera periodically.
 const unsigned long CLOCK_RESYNC_INTERVAL_MS = 3600000UL;  // 1 hour
@@ -90,7 +91,7 @@ const unsigned long CLOCK_RESYNC_RETRY_MS = 60000UL;       // retry after a fail
 // After this many failed polls with "connection refused", search the WiFi for the camera again.
 const int FAILS_KICK_CAMERA = 30;
 // After this many consecutive read timeouts (-11), restart the board (about 2 minutes).
-const int FAILS_RESTART_ON_TIMEOUT = 15;
+const int FAILS_RESTART_ON_TIMEOUT = 8;   // ~30 s of timeouts at 1 s polling
 // Same for failed clock syncs at start-up (retried every 5 s -> about 1.5 minutes).
 const int CLOCK_FAILS_RESTART = 18;
 
@@ -216,10 +217,20 @@ unsigned long clockSyncDueMs = 0;
 unsigned long lastHeapCheckMs = 0;
 String cameraIsoOffset = ISO_TIME_OFFSET;  // UTC offset reported by the camera's clock
 int consecutivePollFails = 0;
+int authRejectCount = 0;
 int clockSyncFails = 0;
 volatile bool otaInProgress = false;  // set by the web task during an HTTP firmware upload
 bool clockReady = false;
 bool monitorReady = false;
+bool quietRecovery = false;  // true after a self-restart: skip the READY lights once
+
+// Kept across a self-restart (ESP.restart, not a power cut) so it is quiet and no scans are missed.
+struct RestartState {
+  uint32_t magic;
+  time_t nextStart;   // where the event search continues after the restart
+};
+const uint32_t RESTART_MAGIC = 0x51554954;
+__NOINIT_ATTR RestartState restartState;
 char statusLine1[17] = "Starting...";
 char statusLine2[17] = "OUTPUTS OFF";
 SemaphoreHandle_t lcdMutex;
@@ -299,6 +310,7 @@ void initJsonFilter()
   event["minor"] = true;
   event["employeeNoString"] = true;
   event["name"] = true;
+  event["time"] = true;
 }
 
 // ------------------------- Relay output -------------------------
@@ -346,11 +358,24 @@ void restoreStatus()
   }
 }
 
+// Wait up to `ms`, but return true at once if a new signal arrives (it is stored in *next).
+bool waitOrNewSignal(uint32_t ms, LightSignal* next)
+{
+  return xQueueReceive(lightQueue, next, pdMS_TO_TICKS(ms)) == pdTRUE;
+}
+
+// A new scan result interrupts the one being shown, so the lights always match the
+// latest scan instead of queueing up several 2.5 s blink sequences.
 void lightTask(void*)
 {
   LightSignal signal;
+  bool pending = false;
   for (;;) {
-    xQueueReceive(lightQueue, &signal, portMAX_DELAY);
+    if (!pending) {
+      xQueueReceive(lightQueue, &signal, portMAX_DELAY);
+    }
+    pending = false;
+
     if (signal == GREEN_SIGNAL) {
       showLcd("PASS", "GREEN LED x5");
     } else if (signal == RED_SIGNAL) {
@@ -369,29 +394,32 @@ void lightTask(void*)
       digitalWrite(RELAY_GREEN_PIN, RELAY_ON);
       digitalWrite(RELAY_RED_PIN, RELAY_ON);
       tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);
-      vTaskDelay(pdMS_TO_TICKS(READY_DURATION_MS));
+      pending = waitOrNewSignal(READY_DURATION_MS, &signal);
     } else if (signal != OFF_SIGNAL) {
-      for (int i = 0; i < SCAN_BLINK_COUNT; i++) {
+      LightSignal current = signal;
+      for (int i = 0; i < SCAN_BLINK_COUNT && !pending; i++) {
         digitalWrite(RELAY_GREEN_PIN,
-                     signal == GREEN_SIGNAL || signal == BOTH_SIGNAL ? RELAY_ON : RELAY_OFF);
+                     current == GREEN_SIGNAL || current == BOTH_SIGNAL ? RELAY_ON : RELAY_OFF);
         digitalWrite(RELAY_RED_PIN,
-                     signal == RED_SIGNAL || signal == BOTH_SIGNAL ? RELAY_ON : RELAY_OFF);
-        if (signal == RED_SIGNAL) {
+                     current == RED_SIGNAL || current == BOTH_SIGNAL ? RELAY_ON : RELAY_OFF);
+        if (current == RED_SIGNAL) {
           tone(BUZZER_PIN, BUZZER_FREQUENCY_HZ);
         }
-        vTaskDelay(pdMS_TO_TICKS(SCAN_BLINK_MS));
-        if (signal == RED_SIGNAL) {
+        pending = waitOrNewSignal(SCAN_BLINK_MS, &signal);
+        if (current == RED_SIGNAL) {
           noTone(BUZZER_PIN);
         }
         allRelayOff();
-        if (i + 1 < SCAN_BLINK_COUNT) {
-          vTaskDelay(pdMS_TO_TICKS(SCAN_BLINK_MS));
+        if (!pending && i + 1 < SCAN_BLINK_COUNT) {
+          pending = waitOrNewSignal(SCAN_BLINK_MS, &signal);
         }
       }
     }
     noTone(BUZZER_PIN);
     allRelayOff();
-    restoreStatus();
+    if (!pending) {
+      restoreStatus();
+    }
   }
 }
 
@@ -1032,7 +1060,7 @@ int getText(const String& url, const String& uri, String* body, String* wwwAuthe
   const char* authHeaders[] = {"WWW-Authenticate"};
 
   http.begin(url);
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.collectHeaders(authHeaders, 1);
   if (authorization.length() > 0) {
@@ -1107,7 +1135,7 @@ String makePayload(int position, const String& startTime, const String& endTime)
   cond["searchID"] = makeSearchId();
   cond["searchResultPosition"] = position;
   cond["maxResults"] = MAX_RESULTS;
-  cond["major"] = 0;
+  cond["major"] = 5;  // access-control events only (scans): far lighter than "all events"
   cond["minor"] = 0;
   cond["startTime"] = startTime;
   cond["endTime"] = endTime;
@@ -1127,7 +1155,7 @@ int postJsonToDoc(const String& payload, JsonDocument& doc, String* wwwAuthentic
   // (HTTPClient then sends "Connection: close").
   http.setReuse(false);
   http.begin(hikvisionUrl);
-  http.setConnectTimeout(HTTP_TIMEOUT_MS);
+  http.setConnectTimeout(HTTP_CONNECT_TIMEOUT_MS);
   http.setTimeout(HTTP_TIMEOUT_MS);
   http.collectHeaders(authHeaders, 1);
   http.addHeader("Content-Type", "application/json");
@@ -1168,28 +1196,47 @@ int postJsonToDoc(const String& payload, JsonDocument& doc, String* wwwAuthentic
   return statusCode;
 }
 
-// Every request gets a FRESH digest challenge (unauthenticated POST -> 401 + nonce -> signed POST).
-// Reusing a nonce made the camera reject ~1 in 4 requests, and Hikvision counts those as failed
-// logins: enough of them and it locks out (ignores) the board's IP for a while (-11 timeouts).
+// Digest auth with ONE request per poll in the normal case: reuse the cached challenge (nc++).
+// When the camera rejects it (nonce expired), fetch a fresh challenge and retry at once.
 bool postAcsEventSearchInner(int position, const String& startTime, const String& endTime, JsonDocument& doc)
 {
   String payload = makePayload(position, startTime, endTime);
   String wwwAuthenticate;
+  int statusCode = HTTP_CODE_UNAUTHORIZED;
 
-  int statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate);  // no credentials: never a failed login
+  if (acsDigestChallenge.length() > 0) {
+    String authorization = makeDigestAuthorization(acsDigestChallenge, "POST", hikvisionUri, acsDigestNonceCount);
+    if (authorization.length() > 0) {
+      statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate, authorization);
+    }
+  }
+
   if (statusCode == HTTP_CODE_UNAUTHORIZED) {
-    acsDigestNonceCount = 0;
-    String authorization = makeDigestAuthorization(wwwAuthenticate, "POST", hikvisionUri, acsDigestNonceCount);
-    if (authorization.length() == 0) {
-      Log.println("[WARN] Camera sent no usable digest challenge");
-      return false;
-    }
-    statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate, authorization);
+    // No challenge yet / nonce expired: unauthenticated request -> fresh nonce -> signed request.
+    statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate);
     if (statusCode == HTTP_CODE_UNAUTHORIZED) {
-      // A fresh nonce was rejected: the username/password is really wrong.
-      Log.println("[ERROR] Camera rejected HIKVISION_USERNAME / HIKVISION_PASSWORD");
-      showStatus("Camera login err", "Check password");
+      acsDigestNonceCount = 0;
+      String authorization = makeDigestAuthorization(wwwAuthenticate, "POST", hikvisionUri, acsDigestNonceCount);
+      if (authorization.length() == 0) {
+        acsDigestChallenge = "";
+        Log.println("[WARN] Camera sent no usable digest challenge");
+        return false;
+      }
+      acsDigestChallenge = wwwAuthenticate;
+      statusCode = postJsonToDoc(payload, doc, &wwwAuthenticate, authorization);
+      if (statusCode == HTTP_CODE_UNAUTHORIZED) {
+        acsDigestChallenge = "";
+        authRejectCount++;
+        if (authRejectCount >= 3) {
+          // Fresh nonces rejected again and again: the username/password is really wrong.
+          Log.println("[ERROR] Camera rejected HIKVISION_USERNAME / HIKVISION_PASSWORD");
+          showStatus("Camera login err", "Check password");
+        }
+      }
     }
+  }
+  if (statusCode == HTTP_CODE_OK) {
+    authRejectCount = 0;
   }
 
   if (statusCode != HTTP_CODE_OK) {
@@ -1224,10 +1271,10 @@ bool postAcsEventSearch(int position, const String& startTime, const String& end
   }
   lastRequestTotalMs = millis() - t0;
 
-  if (!ok && consecutivePollFails + 1 >= 3) {
+  if (!ok && consecutivePollFails + 1 >= 5) {
     // Only show the error on the LCD when it keeps happening, not for one blip.
     if (isTransportError(lastHttpStatus)) {
-      showStatus("Camera offline", "Retrying...");
+      showStatus("Reconnecting...", "camera");
     } else if (lastHttpStatus != HTTP_CODE_UNAUTHORIZED) {
       char detail[17];
       snprintf(detail, sizeof(detail), "HTTP status %d", lastHttpStatus);
@@ -1351,7 +1398,9 @@ void handleEvent(const char* result, JsonObject event, const String& eventKey)
   Log.print(" | ");
   Log.print(isoTime(time(nullptr)));
   Log.print(" | serialNo=");
-  Log.println(eventKey);
+  Log.print(eventKey);
+  Log.print(" | scanned ");
+  Log.println((const char*)(event["time"] | "?"));  // camera time of the scan -> shows the delay
 
   if (strcmp(result, "PASS") == 0) {
     passRelay();
@@ -1452,18 +1501,16 @@ bool pollHikvision()
   return complete;
 }
 
-// Escalate when the camera keeps failing.
-// Camera not answering (screen asleep, WiFi dropped, rebooting, ...): back off instead of
-// hammering it, never restart the board for it, and catch up on missed events when it returns.
+// A failed poll is usually the camera being busy for a moment (e.g. while it recognises a
+// face), so keep polling every second - backing off only delayed the next scan result.
+// Only "connection refused" (camera rebooting / gone) slows down, and a long run of
+// timeouts restarts the board (that clears the stuck-connection state seen in the field).
 void handlePollFailure()
 {
   consecutivePollFails++;
 
-  if (consecutivePollFails == 3) {
-    Log.println("[WARN] Camera not answering; polling every 3 s until it is back");
-  } else if (consecutivePollFails == 10) {
-    Log.println("[WARN] Camera still not answering; polling every 10 s");
-    monitorReady = false;  // play the READY signal again once the camera recovers
+  if (consecutivePollFails == 5) {
+    Log.println("[WARN] Camera not answering for a few seconds");
   }
 
   // -1 = nothing accepts the connection at that IP any more: the router may have given the
@@ -1472,9 +1519,6 @@ void handlePollFailure()
     forgetCameraIp();
   }
 
-  // Seen in the field: after a while the board's connections to the camera only time out (-11)
-  // while a PC can still talk to the camera, and free heap keeps dropping. A restart fixes it
-  // at once (3 s; the camera stays on the router), so do that instead of waiting.
   if (lastHttpStatus == HTTPC_ERROR_READ_TIMEOUT && consecutivePollFails >= FAILS_RESTART_ON_TIMEOUT) {
     restartBoard("Camera timeouts");
   }
@@ -1486,6 +1530,8 @@ void restartBoard(const char* why)
     return;  // a firmware upload is running; it restarts the board itself when done
   }
   Log.printf("[ERROR] %s; restarting board to recover\n", why);
+  restartState.magic = RESTART_MAGIC;
+  restartState.nextStart = nextStart;
   showStatus("Restarting...", why);
   delay(500);
   ESP.restart();
@@ -1493,11 +1539,8 @@ void restartBoard(const char* why)
 
 unsigned long currentPollIntervalMs()
 {
-  if (consecutivePollFails >= 10) {
-    return 10000;
-  }
-  if (consecutivePollFails >= 3) {
-    return 3000;
+  if (consecutivePollFails >= 3 && lastHttpStatus == HTTPC_ERROR_CONNECTION_REFUSED) {
+    return 3000;  // camera rebooting / not listening: no point in asking every second
   }
   return POLL_INTERVAL_MS;
 }
@@ -1512,6 +1555,12 @@ void setup()
   setenv("TZ", TZ_INFO, 1);  // before the first log line so its timestamp is local time
   tzset();
   initLog();
+  if (esp_reset_reason() == ESP_RST_SW && restartState.magic == RESTART_MAGIC) {
+    nextStart = restartState.nextStart;  // pollHikvision() catches up (max MAX_CATCHUP_SECONDS)
+    quietRecovery = true;                // no READY lights/buzzer when it comes back
+    Log.println("[INFO] Recovered from a self-restart; catching up on missed scans");
+  }
+  restartState.magic = 0;
   initJsonFilter();
 
   Wire.begin(LCD_SDA_PIN, LCD_SCL_PIN);
@@ -1633,8 +1682,13 @@ void loop()
       consecutivePollFails = 0;
       if (!monitorReady) {
         monitorReady = true;
-        queueLight(READY_SIGNAL);
-        Log.println("READY - scan now.");
+        if (quietRecovery) {
+          quietRecovery = false;  // back after a self-restart: no READY lights/buzzer
+          Log.println("READY (quiet, after self-restart)");
+        } else {
+          queueLight(READY_SIGNAL);
+          Log.println("READY - scan now.");
+        }
       }
     } else {
       handlePollFailure();
