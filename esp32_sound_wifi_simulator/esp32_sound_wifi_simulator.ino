@@ -17,13 +17,19 @@
 #include <sys/time.h>
 #include <time.h>
 
+// ------------------------- Secrets -------------------------
+// WiFi / OTA / camera passwords live in secrets.h, which is NOT in git.
+// First time: copy secrets.example.h to secrets.h and fill in the real values.
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#error "secrets.h missing: copy secrets.example.h to secrets.h and fill in the passwords"
+#endif
+
 // ------------------------- User config -------------------------
 // The board and the Hikvision camera BOTH join this WiFi router (2.4 GHz, no internet needed).
-// On the Hikvision device: Network -> Wi-Fi -> join this SSID with this password.
-const char* WIFI_SSID = "CHANGE_ME";
-const char* WIFI_PASSWORD = "CHANGE_ME";
+// On the Hikvision device: Network -> Wi-Fi -> join WIFI_SSID (secrets.h).
 const char* MDNS_NAME = "tbh-cam";               // -> http://tbh-cam.local (web log)
-const char* OTA_PASSWORD = "CHANGE_ME";           // password for firmware upload over WiFi
 // WIFI_POWER_8_5dBm / 11dBm / 13dBm / 15dBm / 17dBm / 19_5dBm (max)
 const wifi_power_t WIFI_TX_POWER = WIFI_POWER_15dBm;
 
@@ -33,9 +39,6 @@ const wifi_power_t WIFI_TX_POWER = WIFI_POWER_15dBm;
 const char* CAMERA_STATIC_IP = "";
 const uint16_t CAMERA_SCAN_CONNECT_MS = 150;        // per-address connect timeout while searching
 const unsigned long CAMERA_SCAN_RETRY_MS = 30000UL; // wait between searches
-
-const char* HIKVISION_USERNAME = "CHANGE_ME";
-const char* HIKVISION_PASSWORD = "CHANGE_ME";
 
 // Match the Hikvision device's local timezone. Change both values if it is elsewhere.
 const char* TZ_INFO = "ICT-7";

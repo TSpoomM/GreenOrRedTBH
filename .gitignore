@@ -1,1 +1,9 @@
-config.py
+# Secrets (real passwords) - templates: *.example.*
+secrets.h
+config_local.py
+
+# Build output / caches
+build/
+__pycache__/
+*.pyc
+env/
